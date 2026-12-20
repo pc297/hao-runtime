@@ -443,7 +443,45 @@ static void trap_vfork(hao_thread *t, uint64_t a)
 typedef struct { uint64_t lo, hi; } xrange;
 static xrange *xr;
 static size_t nxr, capxr;
+
 static pthread_mutex_t xr_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t guest_vm_generation = 1;
+static unsigned guest_vm_changes;
+
+static bool guest_vm_cache_enabled(void)
+{
+    return hao_opt.experimental_guest_code &&
+           hao_opt.experimental_guest_code_cache;
+}
+
+void hao_guest_vm_change_begin(void)
+{
+    if (guest_vm_cache_enabled())
+        __atomic_add_fetch(&guest_vm_changes, 1, __ATOMIC_SEQ_CST);
+}
+
+void hao_guest_vm_change_end(void)
+{
+    if (guest_vm_cache_enabled()) {
+        __atomic_add_fetch(&guest_vm_generation, 1, __ATOMIC_SEQ_CST);
+        __atomic_sub_fetch(&guest_vm_changes, 1, __ATOMIC_SEQ_CST);
+    }
+}
+
+uint64_t hao_guest_vm_generation(void)
+{
+    uint64_t g = __atomic_load_n(&guest_vm_generation, __ATOMIC_SEQ_CST);
+
+    if (__atomic_load_n(&guest_vm_changes, __ATOMIC_SEQ_CST))
+        return 0;
+
+    if (g != __atomic_load_n(&guest_vm_generation, __ATOMIC_SEQ_CST))
+        return 0;
+
+    return g;
+}
+
 
 /* under xr_lock: drop [lo, hi) from the set, splitting a range it cuts */
 static void xr_cut(uint64_t lo, uint64_t hi)
@@ -568,7 +606,7 @@ static void *guest_mmap(uint64_t a, uint64_t n, int prot, int flags, int fd, off
 }
 
 /* arg: 0 mmap, 1 mprotect, 2 munmap; the native call with the guest's arguments, then the note */
-static void trap_vm(hao_thread *t, uint64_t which)
+static void trap_vm_impl(hao_thread *t, uint64_t which)
 {
     hao_cpu *c = &t->cpu;
     uint64_t a = c->x[0], n = c->x[1];
@@ -613,6 +651,13 @@ static void trap_vm(hao_thread *t, uint64_t which)
     }
 }
 
+static void trap_vm(hao_thread *t, uint64_t which)
+{
+    hao_guest_vm_change_begin();
+    trap_vm_impl(t, which);
+    hao_guest_vm_change_end();
+}
+
 /* The ARM64 SDK uses flavor 18 for the ten-word LP64 basic result.
  * On ARM, legacy flavor 5 returns the same eight words as flavor 4.
  * Let the native MIG routine check the supplied port, capacity and pointers. */
@@ -633,7 +678,7 @@ static void trap_task_info(hao_thread *t, uint64_t arg)
  * eighth on the stack at their natural size (cur/max protections and inheritance 4 bytes each, the
  * remaps' cur/max pointers 8). */
 enum { MVM_PROTECT, MVM_DEALLOCATE, MVM_ALLOCATE, MVM_MAP, MVM_REMAP, MVM_REMAP_NEW };
-static void trap_mvm(hao_thread *t, uint64_t which)
+static void trap_mvm_impl(hao_thread *t, uint64_t which)
 {
     hao_cpu *c = &t->cpu;
     uint64_t *x = c->x;
@@ -704,6 +749,13 @@ static void trap_mvm(hao_thread *t, uint64_t which)
     }
     }
     x[0] = (uint64_t)(int64_t)kr;
+}
+
+static void trap_mvm(hao_thread *t, uint64_t which)
+{
+    hao_guest_vm_change_begin();
+    trap_mvm_impl(t, which);
+    hao_guest_vm_change_end();
 }
 
 /* xo_warn/xo_err family: text-mode output identical to BSD err(3).
@@ -1204,6 +1256,8 @@ static hao_name_index *ix_built;
 void hao_interpose_fork_child(void)
 {
     xr_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    guest_vm_changes = 0;
+    guest_vm_generation++;
     ix_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
 }
 

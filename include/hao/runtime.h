@@ -767,6 +767,9 @@ int hao_swift_callee_stack_slots(uint64_t native);   /* SysV stack arguments pas
 /* interpose.c: a page the guest mapped or made executable itself (POSIX
  * or Mach VM calls): arm64 code generated at run time, which hao does not run */
 bool hao_guest_exec_mapped(uint64_t a);
+void hao_guest_vm_change_begin(void);
+void hao_guest_vm_change_end(void);
+uint64_t hao_guest_vm_generation(void);
 void hao_guest_vm_note(uint64_t a, uint64_t n, bool exec);   /* the guest mapped [a, a+n): executable or not */
 void hao_interpose_fork_child(void);
 static inline bool hao_swift_async_kind(char k) { return k == 'b' || k == 'h' || k == 'H' || k == 't' || k == 'T'; }

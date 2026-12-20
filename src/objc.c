@@ -690,11 +690,46 @@ static void bind_guest_imps(Class c)
 }
 
 static void attach_pending(Class c);
+static bool data_realized(uint64_t c);
 
-static void register_class(class_t *cls, class_ro_t *ro, const struct objc_image_info *info)
+static void register_class(class_t *cls, class_ro_t *ro, const struct objc_image_info *info, bool early)
 {
     /* a superclass the runtime refused while this class was pending */
     if (cls->superclass && class_ignored(cls->superclass)) { ignore_class(cls, ro, "superclass not registered"); return; }
+    /*
+     * objc_readClassPair requires an already-realized superclass.
+     * Native framework classes may still be unrealized when an
+     * independently loaded guest image supplies their subclasses.
+     */
+    if (!early && !hao_no_guest_code && ro &&
+        cls->superclass &&
+        !class_missing(cls->superclass) &&
+        !hao_image_for_addr(cls->superclass) &&
+        !data_realized(cls->superclass)) {
+
+        Class super = (Class)(uintptr_t)cls->superclass;
+        const char *name = class_getName(super);
+        const char *child = (const char *)(uintptr_t)ro->name;
+
+        HAO_LOG(1,
+            "objc: native superclass %s of %s is unrealized\n",
+            name, child);
+
+        Class known = objc_lookUpClass(name);
+
+        if (known == super) {
+            size_t size = class_getInstanceSize(super);
+
+            HAO_LOG(1,
+                "objc: native superclass %s: realized=%d instanceSize=%zu\n",
+                name, data_realized(cls->superclass), size);
+        } else {
+            HAO_LOG(1,
+                "objc: native superclass %s lookup mismatch: bound=%p lookup=%p\n",
+                name, (void *)super, (void *)known);
+        }
+    }
+
     /* realized meanwhile by guest code (see pending_class): only name it */
     bool realized = !ro || (*(const uint32_t *)(uintptr_t)(cls->data & 0x00007ffffffffff8ull) & RO_REALIZED) != 0;
     Class c;
@@ -1151,9 +1186,9 @@ static void read_image(hao_image *img, bool early)
         }
     }
     for (size_t k = 0; k < pl.n; k++)
-        if (!pl.v[k].deferred) register_class(pl.v[k].cls, pl.v[k].ro, info);
+        if (!pl.v[k].deferred) register_class(pl.v[k].cls, pl.v[k].ro, info, early);
     for (size_t k = 0; k < pl.n; k++)
-        if (pl.v[k].deferred) register_class(pl.v[k].cls, pl.v[k].ro, info);
+        if (pl.v[k].deferred) register_class(pl.v[k].cls, pl.v[k].ro, info, early);
     free(pl.v);
     if (nignored) {
         remap_ignored_refs(img, "__objc_classrefs");

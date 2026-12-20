@@ -1258,7 +1258,7 @@ static const char *cpu_profile_missing(void)
     int translated = 0;
     size_t n = sizeof translated;
     if (sysctlbyname("sysctl.proc_translated", &translated, &n, NULL, 0) != 0) translated = 0;
-    if (!translated && !(c & bit_AVX)) return "AVX";
+//    if (!translated && !(c & bit_AVX)) return "AVX";
     return NULL;
 }
 

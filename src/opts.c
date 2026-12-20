@@ -44,6 +44,8 @@ static const struct { const char *name; size_t off; int boot; } knobs[] = {
     {"no_swiftreg", offsetof(hao_opts_t, no_swiftreg), BOOT_DEV},
     {"no_block_thunks", offsetof(hao_opts_t, no_block_thunks), BOOT_DEV},
     {"no_fixup_thunks", offsetof(hao_opts_t, no_fixup_thunks), BOOT_DEV},
+    {"experimental_guest_code", offsetof(hao_opts_t, experimental_guest_code), BOOT_NO},
+    {"experimental_guest_code_cache", offsetof(hao_opts_t, experimental_guest_code_cache), BOOT_NO},
     {"no_struct_thunks", offsetof(hao_opts_t, no_struct_thunks), BOOT_DEV},
     {"aot_learn", offsetof(hao_opts_t, aot_learn), BOOT_NO},
     {"no_jit_memory", offsetof(hao_opts_t, no_jit_memory), BOOT_NO},

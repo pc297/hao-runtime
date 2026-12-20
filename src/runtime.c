@@ -1162,12 +1162,94 @@ static inline __attribute__((always_inline)) long raw_call(hao_seg *seg)
 }
 
 /* hao_native_from_code's work, and 2 when it did nothing: pc is no native target the cache knows */
+
+/* Experimental interpreter support for generated guest ARM64 code. */
+static bool generated_guest_enabled(void)
+{
+    return hao_opt.experimental_guest_code &&
+           hao_libval_mode() == HAO_LIBVAL_OFF;
+}
+
+static bool generated_guest_readable(uint64_t pc)
+{
+    if ((pc & 3) || hao_wx_covers(pc, 4))
+        return false;
+
+    natural_t depth = 0;
+
+    for (;;) {
+        mach_vm_address_t a = pc;
+        mach_vm_size_t size = 0;
+        vm_region_submap_short_info_data_64_t info;
+        mach_msg_type_number_t cnt =
+            VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+
+        kern_return_t kr = mach_vm_region_recurse(
+            mach_task_self(), &a, &size, &depth,
+            (vm_region_recurse_info_t)&info, &cnt);
+
+        if (kr != KERN_SUCCESS || a > pc)
+            return false;
+
+        if (info.is_submap) {
+            if (++depth > 8)
+                return false;
+            continue;
+        }
+
+        return size >= 4 &&
+               pc - a <= size - 4 &&
+               (info.protection & VM_PROT_READ) &&
+               (info.protection & VM_PROT_EXECUTE);
+    }
+}
+
+
+typedef struct {
+    uint64_t page;
+    uint64_t generation;
+    unsigned left;
+} generated_perm_cache;
+
+static bool generated_guest_readable_cached(
+    uint64_t pc, generated_perm_cache *cache)
+{
+    if (!hao_opt.experimental_guest_code_cache)
+        return generated_guest_readable(pc);
+
+    if ((pc & 3) || hao_wx_covers(pc, 4))
+        return false;
+
+    uint64_t page = pc & ~4095ULL;
+    uint64_t gen = hao_guest_vm_generation();
+
+    if (gen && cache->generation == gen &&
+        cache->page == page && cache->left) {
+        cache->left--;
+        return true;
+    }
+
+    cache->left = 0;
+
+    bool ok = generated_guest_readable(pc);
+
+    if (ok && gen && gen == hao_guest_vm_generation()) {
+        cache->page = page;
+        cache->generation = gen;
+        cache->left = 255;
+    }
+
+    return ok;
+}
+
 static inline __attribute__((always_inline)) int native_from_code(hao_cpu *c)
 {
     hao_thread *t = c->thread;
     hao_seg *seg = t ? t->seg : NULL;
     uint64_t pc = c->pc, target, x1;
     const hao_plan *plan;
+    if (generated_guest_enabled() && hao_guest_exec_mapped(pc))
+        return 2;
     if (pc == HAO_RETURN_MAGIC || !seg || !ncache_get(t, pc, &target, &x1, &plan)) return 2;
     c->host_scratch[HAO_SCRATCH_IN_GUEST] = 0;
     if (x1) c->x[1] = x1;
@@ -1217,6 +1299,7 @@ static void run_loop(void *arg)
     /* a chain of shared-cache redirects being classified: the address the guest branched to, the
      * last nonzero x1 a redirect set, the cache generation the chain started in */
     uint64_t chain_from = 0, chain_x1 = 0, chain_gen = 0;
+    generated_perm_cache perm_cache = {0};
     for (;;) {
         uint64_t pc = c->pc;
         if (pc == HAO_RETURN_MAGIC) break;
@@ -1225,7 +1308,30 @@ static void run_loop(void *arg)
         bool native = true;
         seg->nc_hit = false;
         seg->nc_key = 0;
-        if (ncache_get(t, pc, &target, &x1, &plan)) {   /* what the classification below found last time */
+        bool generated = generated_guest_enabled() &&
+                         !hao_is_trap(pc) &&
+                         !hao_image_for_code(pc) &&
+                         hao_guest_exec_mapped(pc);
+
+        if (!generated)
+            perm_cache.left = 0;
+
+        if (generated) {
+            if (!generated_guest_readable_cached(pc, &perm_cache)) {
+                HAO_LOG(0,
+                    "experimental generated guest code: invalid protection at %#llx\n",
+                    (unsigned long long)pc);
+                abort();
+            }
+
+            static unsigned reported;
+            if (!__atomic_exchange_n(&reported, 1, __ATOMIC_RELAXED))
+                HAO_LOG(0,
+                    "experimental generated guest interpreter entered at %#llx\n",
+                    (unsigned long long)pc);
+
+            native = false;
+        } else if (ncache_get(t, pc, &target, &x1, &plan)) {
             /* a redirect chain that reached an address with its own entry: the chain's start leads to
              * the same target (the redirect table never forgets), so it is remembered too */
             if (chain_from) ncache_put(t, chain_gen, chain_from, target, x1 ? x1 : chain_x1, plan);
@@ -1278,7 +1384,7 @@ static void run_loop(void *arg)
             continue;
         }
         int st;
-        if (hao_use_jit) {
+        if (hao_use_jit && !generated) {
             st = hao_jit_run_block(t);
             t->blocks++;
             if (__builtin_expect(t->eh_direct, 0)) {   /* what hao_native_from_code left: as after native_step above */
@@ -3956,6 +4062,89 @@ static void abort_nesting(dline *l, const hao_thread *t)
     dl_add(l, "  guest x0=%#llx x1=%#llx%s%s%s, depth %d\n", (unsigned long long)t->cpu.x[0],
            (unsigned long long)t->cpu.x[1], str ? " \"" : "", str ? sel : "", str ? "\"" : "", t->depth);
     dl_flush(l);
+
+    /* Extended abort diagnostics: guest registers and memory. */
+    dl_prefix(l);
+    dl_add(l, "  extended: x2=%#llx x19=%#llx x20=%#llx x29=%#llx sp=%#llx\n",
+           (unsigned long long)t->cpu.x[2],
+           (unsigned long long)t->cpu.x[19],
+           (unsigned long long)t->cpu.x[20],
+           (unsigned long long)t->cpu.x[29],
+           (unsigned long long)t->cpu.x[31]);
+    dl_flush(l);
+
+    const unsigned regs[] = {0, 19, 21, 29};
+
+    for (unsigned j = 0; j < sizeof regs / sizeof regs[0]; j++) {
+        unsigned r = regs[j];
+        uint64_t a = t->cpu.x[r];
+        uint64_t words[3];
+        hao_identity_info info = {0};
+
+        dl_prefix(l);
+        dl_add(l, "  extended: x%u=%#llx",
+               r, (unsigned long long)a);
+
+        if (hao_identity_guest_image((const void *)(uintptr_t)a, &info)) {
+            dl_add(l, " owner=%s vmaddr=%#llx",
+                   info.path,
+                   (unsigned long long)(a - info.slide));
+        } else {
+            dl_add(l, " owner=not a registered guest image");
+        }
+
+        dl_add(l, "\n");
+        dl_flush(l);
+
+        dl_prefix(l);
+        if (probe_read(a, words, sizeof words)) {
+            dl_add(l, "  extended: [x%u] = %016llx %016llx %016llx\n",
+                   r,
+                   (unsigned long long)words[0],
+                   (unsigned long long)words[1],
+                   (unsigned long long)words[2]);
+        } else {
+            dl_add(l, "  extended: [x%u] unreadable\n", r);
+        }
+        dl_flush(l);
+    }
+
+
+    /* Walk guest ARM64 frame records within the guest stack. */
+    uint64_t fp = t->cpu.x[29];
+    uint64_t lo = (uint64_t)(uintptr_t)t->stack;
+    uint64_t hi = lo + t->stack_size;
+
+    dl_prefix(l);
+    dl_add(l, "  guest stack: %#llx - %#llx\n",
+           (unsigned long long)lo,
+           (unsigned long long)hi);
+    dl_flush(l);
+
+    for (unsigned i = 0; i < 32; i++) {
+        uint64_t frame[2];
+
+        if (fp < lo || fp > hi - sizeof frame || (fp & 15))
+            break;
+
+        if (!probe_read(fp, frame, sizeof frame))
+            break;
+
+        dl_prefix(l);
+        dl_add(l, "  guest frame %u: fp=%#llx saved_lr=%#llx",
+               i,
+               (unsigned long long)fp,
+               (unsigned long long)frame[1]);
+        dl_guest_addr(l, frame[1]);
+        dl_add(l, "\n");
+        dl_flush(l);
+
+        if (frame[0] <= fp)
+            break;
+
+        fp = frame[0];
+    }
+
     const hao_seg *s = t->seg;
     for (int k = 0; s && k < 16; k++, s = s->prev) {
         dl_prefix(l);
@@ -5027,7 +5216,7 @@ static void register_ready_owner(unsigned count, const struct mach_header **head
     hao_image *im = scope->owner;
     scope->resuming = true;
     void *handle = runtime_dlopen(scope->path, RTLD_LAZY | RTLD_NOLOAD);
-    if (handle && _dyld_get_dlopen_image_header(handle) == header) {
+    if (handle && _dyld_get_dlopen_image_header && _dyld_get_dlopen_image_header(handle) == header) {
         scope->pinned = handle;
         im->dep_handle[scope->ordinal - 1] = scope->pinned;
         im->native_ctor_pending = true;

@@ -150,6 +150,15 @@ void hao_guest_svc(hao_thread *t)
     }
     uint64_t rdx = 0;
     int err = 0;
+    bool changes_vm =
+        ((xnum >> 24) == 2 &&
+         (bsd == SYS_mmap || bsd == SYS_munmap || bsd == SYS_mprotect)) ||
+        ((xnum >> 24) == 1 &&
+         (bsd == 10 || bsd == 12 || bsd == 14 || bsd == 15) &&
+         (mach_port_t)args[0] == mach_task_self());
+
+    if (changes_vm) hao_guest_vm_change_begin();
+
     long r = hao_raw_syscall(xnum, args, &rdx, &err);
     if (vm_addr && r == KERN_SUCCESS) memcpy(vm_addr, &vm_snap, sizeof vm_snap);   /* raw_vm_guarded's copy, back */
     if (env) munmap(env, envlen);
@@ -170,6 +179,8 @@ void hao_guest_svc(hao_thread *t)
         else if (bsd == 14 && !args[3] && (args[4] & VM_PROT_EXECUTE))
             hao_guest_vm_note(args[1], args[2], true);
     }
+    if (changes_vm) hao_guest_vm_change_end();
+
     c->x[0] = (uint64_t)r;
     c->x[1] = rdx;
     unsigned nzcv = hao_nzcv(c) & ~2u;
