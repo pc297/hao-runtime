@@ -20,6 +20,127 @@ Assistant to the desktop on a **13-inch 2012 MacBook Pro (MacBookPro9,2)**.
 The current tested release is 27.2.1 (26B131), which the generated interface
 tables describe; 27.0 (26A428) was the earlier target.
 
+## Experimental Sequoia / non-AVX / Civilization VII compatibility fork
+
+This fork of [lythka's hao-runtime](https://github.com/lythka/hao-runtime)
+extends runtime compatibility to macOS Sequoia and pre-AVX Intel Macs,
+with Civilization VII as an initial real-world application test.
+
+### Changes relative to upstream
+
+#### macOS Sequoia
+
+- Added `sequoia_compat.h` for compatibility with the macOS 15 SDK.
+- Added fallback definitions for missing Mach-O load commands and
+  process architecture information.
+- Weak-linked and guarded `_dyld_get_dlopen_image_header`,
+  which is unavailable on Sequoia.
+- Enabled standalone runtime execution under macOS Sequoia 15.0.
+
+#### Non-AVX Intel processors
+
+- Relaxed the AVX startup requirement to allow execution on
+  Westmere-class Intel processors.
+- Retained upstream's existing x86-64-v2/SSE4.2 translation paths.
+- Tested ARM64 execution without AVX, AVX2 or FMA.
+
+#### Civilization VII and general application compatibility
+
+- Added experimental support for executing dynamically generated
+  ARM64 code, including V8-generated code.
+- Added optional generated-code and memory-permission caching
+  to reduce interpreter overhead.
+- Added an option to disable heuristic function-pointer fixup
+  thunking where it causes incorrect indirect call routing.
+- Fixed Objective-C class registration when native superclasses
+  have not yet been realized, resolving AppKit/NSWindow
+  initialization issues.
+- Added additional crash diagnostics.
+- Added regression test sources and a Civilization VII launch script.
+
+### Building under Sequoia
+
+From the repository root:
+
+    make B=build/macos-15.0 CC="clang -include $PWD/sequoia_compat.h" -j 24
+
+### Running Civilization VII
+
+Start Steam with a legitimately licensed copy of Civilization VII
+installed in its default location, then run:
+
+    chmod +x launch_civ7.sh
+    ./launch_civ7.sh
+
+The launch script enables the experimental compatibility options and
+records timestamped diagnostic logs.
+
+### Tested hardware and software
+
+- Mac Pro 5,1 (Mid 2010)
+- Dual Intel Xeon X5690, 3.46 GHz (12 cores / 24 threads)
+- 128 GB DDR3 RAM
+- AMD Radeon RX 580 8 GB (Metal 2)
+- macOS Sequoia 15.0 (24A335)
+- Civilization VII 1.5.1 (1334128), ARM64 Steam version
+
+### Results
+
+- ARM64 command-line application execution: working
+- Dynamically generated ARM64 code execution: working
+- ARM64 AppKit window creation: working
+- Steam API initialization: working
+- Civilization VII main menu: working
+- Map generation: working
+- Native AMD Metal 2 rendering: working
+- Interactive gameplay and city founding: working
+
+Initial observations suggest double-digit in-game frame rates at
+1680 x 1050 with medium graphics settings, although intermittent
+stuttering remains. Performance has not yet been formally benchmarked.
+
+Map generation took approximately 27 minutes.
+
+The ARM64 BogoMIPS benchmark achieved 1,224 BogoMIPS, compared
+with 3,284 BogoMIPS natively on x86-64, corresponding to approximately
+37.3% of native performance in this particular benchmark.
+
+### Experimental runtime options
+
+| Environment variable | Purpose |
+| --- | --- |
+| `HAO_CRASH_TRACE=1` | Additional crash diagnostics |
+| `HAO_NO_FIXUP_THUNKS=1` | Disable heuristic function-pointer fixup thunking |
+| `HAO_EXPERIMENTAL_GUEST_CODE=1` | Enable generated ARM64 code execution |
+| `HAO_EXPERIMENTAL_GUEST_CODE_CACHE=1` | Enable experimental generated-code caching |
+
+### Known limitations
+
+- Pre-AVX support is experimental, particularly regarding upstream
+  assumptions about 128-bit atomic memory operations.
+- Generated-code interpretation and NEON floating-point translation
+  remain significant performance bottlenecks.
+- Generated interface tables retain their original upstream macOS target.
+- Long-term stability and full application compatibility remain untested.
+- This is not an official Civilization VII port.
+
+This project is intended for software interoperability. It does not
+include Civilization VII binaries or assets and is not intended to
+circumvent DRM or ownership checks.
+
+### Discussion
+
+[MacRumors: Civilization VII ARM64 running on Intel on a Mac Pro 5,1](https://forums.macrumors.com/threads/civilization-vii-arm64-running-on-intel-on-a-mac-pro-5-1-under-macos-sequoia-using-hao-runtime.2496992/)
+
+### Acknowledgements
+
+Many thanks to lythka for developing hao-runtime and making this
+experiment possible.
+
+Initial Sequoia build and non-AVX compatibility work was conducted
+with assistance from Google AI, with subsequent runtime compatibility,
+diagnostics and optimization work assisted by ChatGPT.
+
 ## Read first
 
 hao is experimental. Use it only on a **dedicated test machine** whose
