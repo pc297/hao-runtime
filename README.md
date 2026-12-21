@@ -26,6 +26,10 @@ This fork of [lythka's hao-runtime](https://github.com/lythka/hao-runtime)
 extends runtime compatibility to macOS Sequoia and pre-AVX Intel Macs,
 with Civilization VII as an initial real-world application test.
 
+### Performance and legacy GPU compatibility
+
+Recent optimizations to generated ARM64 code execution, memory-permission caching and executable-range lookups have dramatically reduced loading times and improved gameplay responsiveness. Civilization VII is now genuinely playable on a classic Mac Pro 5,1 with dual Westmere Xeons and an RX 580, with subjectively 30+ FPS when panning and saved-game loading times of approximately 3–5 minutes. Experimental Metal compatibility shims also enable gameplay on older MTLGPUFamilyMac1 hardware, including Intel Iris 5100 graphics in the 2014 MacBook Pro. Some intermittent audio stuttering and synchronization issues remain, particularly on lower-powered systems.
+
 ### Changes relative to upstream
 
 #### macOS Sequoia
