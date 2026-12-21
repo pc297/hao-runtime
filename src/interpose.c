@@ -507,6 +507,7 @@ void hao_guest_vm_note(uint64_t a, uint64_t n, bool exec)
     if (!n || a + n < a) return;
     uint64_t lo = a & ~(uint64_t)4095, hi = (a + n + 4095) & ~(uint64_t)4095;
     hao_crit_enter();
+    hao_guest_vm_change_begin();
     pthread_mutex_lock(&xr_lock);
     xr_cut(lo, hi);
     if (exec) {
@@ -517,24 +518,84 @@ void hao_guest_vm_note(uint64_t a, uint64_t n, bool exec)
         xr[k] = (xrange){lo, hi};
         nxr++;
     }
+    hao_guest_vm_change_end();
     pthread_mutex_unlock(&xr_lock);
     hao_crit_leave();
 }
 
+
+/* Positive-only per-thread executable-range cache.
+ * Never caches native/non-executable target classifications.
+ * Registry changes invalidate all entries through VM generation.
+ */
+static bool xr_cached_hit(hao_thread *t, uint64_t a, uint64_t gen)
+{
+    uint64_t seq =
+        __atomic_load_n(&t->xr_cache_seq, __ATOMIC_ACQUIRE);
+
+    if (seq & 1) return false;
+
+    uint64_t g =
+        __atomic_load_n(&t->xr_cache_generation, __ATOMIC_RELAXED);
+    uint64_t lo =
+        __atomic_load_n(&t->xr_cache_lo, __ATOMIC_RELAXED);
+    uint64_t hi =
+        __atomic_load_n(&t->xr_cache_hi, __ATOMIC_RELAXED);
+
+    return g == gen && a >= lo && a < hi &&
+        seq == __atomic_load_n(&t->xr_cache_seq, __ATOMIC_SEQ_CST) &&
+        gen == hao_guest_vm_generation();
+}
+
+static void xr_cached_put(hao_thread *t, uint64_t gen, xrange r)
+{
+    uint64_t seq =
+        __atomic_load_n(&t->xr_cache_seq, __ATOMIC_RELAXED);
+
+    if (seq & 1) return;
+
+    __atomic_store_n(&t->xr_cache_seq, seq + 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&t->xr_cache_generation, gen, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->xr_cache_lo, r.lo, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->xr_cache_hi, r.hi, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->xr_cache_seq, seq + 2, __ATOMIC_RELEASE);
+}
+
 bool hao_guest_exec_mapped(uint64_t a)
 {
+    uint64_t gen = guest_vm_cache_enabled()
+        ? hao_guest_vm_generation() : 0;
+
+    hao_thread *t = gen ? hao_current_peek() : NULL;
+    if (!t) gen = 0;
+
+    if (gen && xr_cached_hit(t, a, gen))
+        return true;
+
     bool r = false;
+
     hao_crit_enter();
     pthread_mutex_lock(&xr_lock);
+
     size_t lo = 0, hi = nxr;
     while (lo < hi) {
         size_t mid = (lo + hi) / 2;
+
         if (xr[mid].hi <= a) lo = mid + 1;
         else if (xr[mid].lo > a) hi = mid;
-        else { r = true; break; }
+        else {
+            r = true;
+
+            if (gen && gen == hao_guest_vm_generation())
+                xr_cached_put(t, gen, xr[mid]);
+
+            break;
+        }
     }
+
     pthread_mutex_unlock(&xr_lock);
     hao_crit_leave();
+
     return r;
 }
 

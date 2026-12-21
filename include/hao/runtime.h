@@ -44,6 +44,7 @@ typedef struct hao_seg {
     const struct hao_plan *nc_plan;
     uint64_t nc_target, nc_key, nc_x1, nc_gen;
     bool nc_hit;
+    bool generated_perm_dirty;
     uint64_t async_target;  /* guest continuation of the pending native async tail call */
     bool async_resume;  /* native_step resumes the guest continuation at cpu.pc */
     uint8_t sync_state;  /* HAO_SYNC_*: whether SIGSEGV or SIGBUS is blocked in this segment (hao_probe_safe) */
@@ -153,6 +154,11 @@ typedef struct hao_thread {
     /* runtime.c callback_plain / callback_swift_run: the guest function native code is calling (0: none),
      * for the same records; a nested callback's is restored when it returns */
     uint64_t callback_guest;
+    /* Per-thread executable-range cache. */
+    uint64_t xr_cache_seq;
+    uint64_t xr_cache_generation;
+    uint64_t xr_cache_lo;
+    uint64_t xr_cache_hi;
 } hao_thread;
 
 /* Frames at segment depth `depth` and deeper were abandoned (a nonlocal jump or an exception): a cache

@@ -1170,7 +1170,9 @@ static bool generated_guest_enabled(void)
            hao_libval_mode() == HAO_LIBVAL_OFF;
 }
 
-static bool generated_guest_readable(uint64_t pc)
+
+static bool generated_guest_readable(
+    uint64_t pc, uint64_t *base, uint64_t *length)
 {
     if ((pc & 3) || hao_wx_covers(pc, 4))
         return false;
@@ -1197,46 +1199,131 @@ static bool generated_guest_readable(uint64_t pc)
             continue;
         }
 
-        return size >= 4 &&
-               pc - a <= size - 4 &&
-               (info.protection & VM_PROT_READ) &&
-               (info.protection & VM_PROT_EXECUTE);
+        bool ok = size >= 4 &&
+                  pc - a <= size - 4 &&
+                  (info.protection & VM_PROT_READ) &&
+                  (info.protection & VM_PROT_EXECUTE);
+
+        if (ok) {
+            if (base) *base = a;
+            if (length) *length = size;
+        }
+
+        return ok;
     }
 }
 
+#define GENERATED_CACHE_REGIONS 4
 
 typedef struct {
-    uint64_t page;
+    uint64_t base;
+    uint64_t size;
+} generated_perm_region;
+
+typedef struct {
+    generated_perm_region regions[GENERATED_CACHE_REGIONS];
     uint64_t generation;
     unsigned left;
+    unsigned next;
 } generated_perm_cache;
+
+
+enum {
+    GC_HIT, GC_BUSY, GC_EMPTY, GC_GENERATION,
+    GC_REGION, GC_FULL, GC_BOUNDARY, GC_BUDGET,
+    GC_COUNT
+};
+
+static uint64_t gc_stats[GC_COUNT];
+static uint64_t gc_total;
+
+static void gc_record(unsigned reason)
+{
+    __atomic_add_fetch(&gc_stats[reason], 1, __ATOMIC_RELAXED);
+
+    if (reason >= GC_BOUNDARY)
+        return;
+
+    uint64_t n = __atomic_add_fetch(
+        &gc_total, 1, __ATOMIC_RELAXED);
+
+    if ((n & 65535) == 0) {
+        unsigned long long v[GC_COUNT];
+
+        for (unsigned i = 0; i < GC_COUNT; i++)
+            v[i] = __atomic_load_n(
+                &gc_stats[i], __ATOMIC_RELAXED);
+
+        HAO_LOG(0,
+            "guest-cache total=%llu hit=%llu busy=%llu "
+            "empty=%llu generation=%llu region=%llu "
+            "full=%llu boundary=%llu budget=%llu\n",
+            (unsigned long long)n,
+            v[0], v[1], v[2], v[3],
+            v[4], v[5], v[6], v[7]);
+    }
+}
+
+static void gc_invalidate(generated_perm_cache *cache)
+{
+    if (cache->left)
+        gc_record(GC_BOUNDARY);
+    cache->left = 0;
+}
 
 static bool generated_guest_readable_cached(
     uint64_t pc, generated_perm_cache *cache)
 {
     if (!hao_opt.experimental_guest_code_cache)
-        return generated_guest_readable(pc);
+        return generated_guest_readable(pc, NULL, NULL);
 
     if ((pc & 3) || hao_wx_covers(pc, 4))
         return false;
 
-    uint64_t page = pc & ~4095ULL;
     uint64_t gen = hao_guest_vm_generation();
 
-    if (gen && cache->generation == gen &&
-        cache->page == page && cache->left) {
-        cache->left--;
-        return true;
+    if (!gen) {
+        gc_record(GC_BUSY);
+        cache->left = 0;
+        return generated_guest_readable(pc, NULL, NULL);
     }
 
-    cache->left = 0;
+    unsigned reason = !cache->left ? GC_EMPTY :
+        cache->generation != gen ? GC_GENERATION : GC_REGION;
 
-    bool ok = generated_guest_readable(pc);
-
-    if (ok && gen && gen == hao_guest_vm_generation()) {
-        cache->page = page;
+    if (!cache->left || cache->generation != gen) {
+        *cache = (generated_perm_cache){0};
         cache->generation = gen;
-        cache->left = 255;
+        cache->left = 256;
+    }
+
+    if (--cache->left == 0)
+        gc_record(GC_BUDGET);
+
+    for (unsigned i = 0; i < GENERATED_CACHE_REGIONS; i++) {
+        generated_perm_region *r = &cache->regions[i];
+
+        if (r->size >= 4 && pc >= r->base &&
+            pc - r->base <= r->size - 4) {
+            gc_record(GC_HIT);
+            return true;
+        }
+    }
+
+    if (reason == GC_REGION &&
+        cache->next >= GENERATED_CACHE_REGIONS)
+        reason = GC_FULL;
+
+    gc_record(reason);
+
+    uint64_t base = 0, size = 0;
+    bool ok = generated_guest_readable(pc, &base, &size);
+
+    if (ok && gen == hao_guest_vm_generation()) {
+        unsigned i = cache->next++ % GENERATED_CACHE_REGIONS;
+        cache->regions[i] = (generated_perm_region){base, size};
+    } else {
+        cache->left = 0;
     }
 
     return ok;
@@ -1250,7 +1337,11 @@ static inline __attribute__((always_inline)) int native_from_code(hao_cpu *c)
     const hao_plan *plan;
     if (generated_guest_enabled() && hao_guest_exec_mapped(pc))
         return 2;
-    if (pc == HAO_RETURN_MAGIC || !seg || !ncache_get(t, pc, &target, &x1, &plan)) return 2;
+    if (pc == HAO_RETURN_MAGIC || !seg ||
+        !ncache_get(t, pc, &target, &x1, &plan)) return 2;
+
+    __atomic_store_n(&seg->generated_perm_dirty,
+                     true, __ATOMIC_RELAXED);
     c->host_scratch[HAO_SCRATCH_IN_GUEST] = 0;
     if (x1) c->x[1] = x1;
     c->pc = target;
@@ -1300,6 +1391,8 @@ static void run_loop(void *arg)
      * last nonzero x1 a redirect set, the cache generation the chain started in */
     uint64_t chain_from = 0, chain_x1 = 0, chain_gen = 0;
     generated_perm_cache perm_cache = {0};
+    uint64_t ordinary_since = 0;
+    uint64_t ordinary_limit = 0;
     for (;;) {
         uint64_t pc = c->pc;
         if (pc == HAO_RETURN_MAGIC) break;
@@ -1313,10 +1406,21 @@ static void run_loop(void *arg)
                          !hao_image_for_code(pc) &&
                          hao_guest_exec_mapped(pc);
 
-        if (!generated)
-            perm_cache.left = 0;
+        if (__atomic_load_n(&seg->generated_perm_dirty,
+                            __ATOMIC_RELAXED)) {
+            gc_invalidate(&perm_cache);
+            ordinary_since = 0;
+            __atomic_store_n(&seg->generated_perm_dirty,
+                             false, __ATOMIC_RELAXED);
+        }
 
         if (generated) {
+            if (ordinary_since) {
+                if (!ordinary_limit ||
+                    mach_absolute_time() - ordinary_since >= ordinary_limit)
+                    gc_invalidate(&perm_cache);
+                ordinary_since = 0;
+            }
             if (!generated_guest_readable_cached(pc, &perm_cache)) {
                 HAO_LOG(0,
                     "experimental generated guest code: invalid protection at %#llx\n",
@@ -1341,6 +1445,8 @@ static void run_loop(void *arg)
             seg->nc_plan = plan;
             seg->nc_target = target;
         } else if (hao_is_trap(pc) || !hao_image_for_code(pc)) {
+            gc_invalidate(&perm_cache);
+            ordinary_since = 0;
             if (!hao_is_trap(pc)) {
                 if (!chain_from) chain_gen = __atomic_load_n(&hao_ncache_gen, __ATOMIC_ACQUIRE);   /* before any lookup */
                 uint64_t g = hao_guest_of_entry(pc);
@@ -1369,6 +1475,8 @@ static void run_loop(void *arg)
         } else native = false;
         chain_from = 0;
         if (native) {
+            gc_invalidate(&perm_cache);
+            ordinary_since = 0;
             if (hao_eh_guard(native_step, seg, HAO_GUARD_NATIVE)) {
                 hao_eh_landed(t);
                 hao_tsan_frames_to(t, seg->tsan_frames_at_entry);   /* the call's pushed site is unwound */
@@ -1383,6 +1491,22 @@ static void run_loop(void *arg)
             }
             continue;
         }
+        if (!generated && perm_cache.left) {
+            if (!ordinary_since) {
+                if (!ordinary_limit) {
+                    mach_timebase_info_data_t tb;
+                    if (mach_timebase_info(&tb) == KERN_SUCCESS &&
+                        tb.numer && tb.denom)
+                        ordinary_limit =
+                            (1000000ULL * tb.denom) / tb.numer;
+                }
+                ordinary_since = mach_absolute_time();
+            }
+
+            if (--perm_cache.left == 0)
+                gc_record(GC_BUDGET);
+        }
+
         int st;
         if (hao_use_jit && !generated) {
             st = hao_jit_run_block(t);
@@ -1407,8 +1531,15 @@ static void run_loop(void *arg)
         }
         switch (st) {
         case HAO_EXIT_NONE: case HAO_EXIT_BRANCH: break;
-        case HAO_EXIT_SVC: hao_guest_svc(t); break;
-        default: guest_fault(t, st);
+        case HAO_EXIT_SVC:
+            gc_invalidate(&perm_cache);
+            ordinary_since = 0;
+            hao_guest_svc(t);
+            break;
+        default:
+            gc_invalidate(&perm_cache);
+            ordinary_since = 0;
+            guest_fault(t, st);
         }
     }
 }
@@ -1439,6 +1570,10 @@ void hao_run(hao_thread *t, const hao_cpu *outer)
     }
     hao_seg seg;
     seg.prev = t->seg;
+    seg.generated_perm_dirty = false;
+    if (seg.prev)
+        __atomic_store_n(&seg.prev->generated_perm_dirty,
+                         true, __ATOMIC_RELAXED);
     seg.t = t;
     seg.outer = outer;
     seg.depth = ++t->depth;

@@ -747,6 +747,9 @@ static void tramp(int sig, siginfo_t *info, void *ctx)
         return;
     }
     hao_thread *t = hao_current();
+    if (t->seg)
+        __atomic_store_n(&t->seg->generated_perm_dirty,
+                         true, __ATOMIC_RELAXED);
     siginfo_t si = *info;
     if (__atomic_load_n(&t->sig_redeliver, __ATOMIC_ACQUIRE) & bit) {
         __atomic_fetch_and(&t->sig_redeliver, ~bit, __ATOMIC_ACQ_REL);
@@ -923,6 +926,9 @@ bool hao_signal_forward(int sig, siginfo_t *info, void *ctx)
     sigset_t mask = g->mask;
     if (h <= 1) return false;   /* SIG_DFL; SIG_IGN of a fault is fatal too */
     hao_thread *t = hao_current();
+    if (t->seg)
+        __atomic_store_n(&t->seg->generated_perm_dirty,
+                         true, __ATOMIC_RELAXED);
     /* natively the signal is blocked while its handler runs, and a fault
      * with it blocked is fatal; hao cannot block it (it carries native->guest
      * calls), so it emulates that */
